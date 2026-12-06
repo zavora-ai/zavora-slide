@@ -3,7 +3,7 @@
 use std::io::{Seek, Write};
 use std::path::Path;
 
-use zavora_slide_opc::{OpcPackage, rel_types};
+use zavora_slide_opc::{OpcPackage, PackageLimits, rel_types};
 use zavora_slide_oxml::{Presentation as PresXml, RawPart, SlideIdEntry};
 
 use crate::error::{Result, SlideError};
@@ -64,15 +64,53 @@ impl Presentation {
     /// original unmodeled detail (custom shapes, exact run formatting) is not
     /// preserved. Structural changes (add/delete/move/duplicate slide, theme,
     /// slide size) fall back to a full rebuild from the engine's model.
+    ///
+    /// The package is read within [`PackageLimits::DEFAULT`]; use
+    /// [`Presentation::open_with_limits`] for files from an untrusted source.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         Self::open_from_package(OpcPackage::open(path)?)
     }
 
+    /// Open an existing `.pptx` (see [`Presentation::open`]), refusing a
+    /// package that exceeds `limits`.
+    ///
+    /// ```no_run
+    /// use zavora_slide::{PackageLimits, Presentation};
+    ///
+    /// let limits = PackageLimits {
+    ///     max_total_size: 256 * 1024 * 1024,
+    ///     ..PackageLimits::default()
+    /// };
+    /// let deck = Presentation::open_with_limits("upload.pptx", &limits)?;
+    /// # Ok::<(), zavora_slide::SlideError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlideError::Opc`] wrapping `OpcError::LimitExceeded` when the
+    /// package is larger than `limits` allows.
+    pub fn open_with_limits<P: AsRef<Path>>(path: P, limits: &PackageLimits) -> Result<Self> {
+        let file = std::fs::File::open(path)?;
+        Self::open_from_package(OpcPackage::from_reader_with_limits(file, limits)?)
+    }
+
     /// Open from in-memory `.pptx` bytes (see [`Presentation::open`]).
     pub fn open_from_bytes(bytes: &[u8]) -> Result<Self> {
-        Self::open_from_package(OpcPackage::from_reader(std::io::Cursor::new(
-            bytes.to_vec(),
-        ))?)
+        Self::open_from_bytes_with_limits(bytes, &PackageLimits::DEFAULT)
+    }
+
+    /// Open from in-memory `.pptx` bytes, refusing a package that exceeds
+    /// `limits` (see [`Presentation::open_with_limits`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlideError::Opc`] wrapping `OpcError::LimitExceeded` when the
+    /// package is larger than `limits` allows.
+    pub fn open_from_bytes_with_limits(bytes: &[u8], limits: &PackageLimits) -> Result<Self> {
+        Self::open_from_package(OpcPackage::from_reader_with_limits(
+            std::io::Cursor::new(bytes),
+            limits,
+        )?)
     }
 
     fn open_from_package(pkg: OpcPackage) -> Result<Self> {
@@ -87,14 +125,35 @@ impl Presentation {
 
         // Slides in id-list order; resolve each rel target to a part.
         let rels = pkg.get_part_rels("/ppt/presentation.xml");
+        let mut seen_parts = std::collections::HashSet::new();
+        // What many slides share — a picture, a layout's placeholder boxes, a theme's colours — is
+        // read once and shared, so the memory and time an open takes follow the package's size,
+        // not its slide count times the size of what the slides point at.
+        let mut shared_media: std::collections::HashMap<String, std::sync::Arc<[u8]>> =
+            std::collections::HashMap::new();
+        let mut shared_layouts: std::collections::HashMap<String, SharedLayout> =
+            std::collections::HashMap::new();
         for entry in &parsed.slide_ids {
             let target = rels
                 .and_then(|r| r.get_by_id(&entry.r_id))
                 .map(|rel| OpcPackage::resolve_rel_target("/ppt/presentation.xml", &rel.target));
+            // A slide part listed twice would be parsed, and its pictures held, once per
+            // listing: a few bytes of presentation.xml could multiply one part without bound.
+            if let Some(part) = target.as_deref()
+                && !seen_parts.insert(normalize_part_path(part))
+            {
+                return Err(SlideError::InvalidInput(format!(
+                    "presentation.xml lists slide part '{part}' more than once; \
+                     the package is malformed"
+                )));
+            }
             let mut data = SlideData::new();
             data.sld_id = Some((entry.id, entry.r_id.clone()));
             if let Some(part_path) = target.as_deref() {
                 data.source_part = Some(part_path.to_string());
+                if let Some(slide_rels) = pkg.get_part_rels(part_path) {
+                    data.rel_ids = slide_rels.items.iter().map(|rel| rel.id.clone()).collect();
+                }
                 if let Some(part) = pkg.get_part(part_path) {
                     // Authoritative editable DOM (lossless, surgical edits).
                     data.dom = Some(zavora_slide_oxml::SlideDom::parse(part)?);
@@ -130,7 +189,10 @@ impl Presentation {
                                 &rel.target,
                             ));
                             if let Some(bytes) = pkg.get_part(&media_path) {
-                                data.media.insert(rel.id.clone(), bytes.to_vec());
+                                let shared = shared_media
+                                    .entry(media_path)
+                                    .or_insert_with(|| std::sync::Arc::from(bytes));
+                                data.media.insert(rel.id.clone(), shared.clone());
                             }
                         }
                     }
@@ -145,47 +207,11 @@ impl Presentation {
                             part_path,
                             &layout_rel.target,
                         ));
-
-                        // The master first, so anything the layout states of its own wins.
-                        if let Some(layout_rels) = pkg.get_part_rels(&layout_path)
-                            && let Some(master_rel) =
-                                layout_rels.get_by_type(rel_types::SLIDE_MASTER)
-                        {
-                            let master_path = normalize_part_path(&OpcPackage::resolve_rel_target(
-                                &layout_path,
-                                &master_rel.target,
-                            ));
-                            if let Some(bytes) = pkg.get_part(&master_path) {
-                                data.layout_boxes.extend(placeholder_boxes(bytes));
-                            }
-                        }
-                        if let Some(bytes) = pkg.get_part(&layout_path) {
-                            data.layout_boxes.extend(placeholder_boxes(bytes));
-                        }
-
-                        // The theme the master points at, for the colours a slide names rather than
-                        // states.
-                        if let Some(layout_rels) = pkg.get_part_rels(&layout_path)
-                            && let Some(master_rel) =
-                                layout_rels.get_by_type(rel_types::SLIDE_MASTER)
-                        {
-                            let master_path = normalize_part_path(&OpcPackage::resolve_rel_target(
-                                &layout_path,
-                                &master_rel.target,
-                            ));
-                            if let Some(master_rels) = pkg.get_part_rels(&master_path)
-                                && let Some(theme_rel) = master_rels.get_by_type(rel_types::THEME)
-                            {
-                                let theme_path =
-                                    normalize_part_path(&OpcPackage::resolve_rel_target(
-                                        &master_path,
-                                        &theme_rel.target,
-                                    ));
-                                if let Some(bytes) = pkg.get_part(&theme_path) {
-                                    data.theme_colours = theme_colours(bytes);
-                                }
-                            }
-                        }
+                        let layout = shared_layouts
+                            .entry(layout_path)
+                            .or_insert_with_key(|layout_path| read_layout(&pkg, layout_path));
+                        data.layout_boxes = layout.boxes.clone();
+                        data.theme_colours = layout.theme_colours.clone();
                     }
 
                     // The charts this slide points at, kept the same way and for the same reason: a
@@ -198,7 +224,10 @@ impl Presentation {
                                 &rel.target,
                             ));
                             if let Some(bytes) = pkg.get_part(&chart_path) {
-                                data.media.insert(rel.id.clone(), bytes.to_vec());
+                                let shared = shared_media
+                                    .entry(chart_path)
+                                    .or_insert_with(|| std::sync::Arc::from(bytes));
+                                data.media.insert(rel.id.clone(), shared.clone());
                             }
                         }
                     }
@@ -458,6 +487,98 @@ impl Presentation {
         })
     }
 
+    /// The `chart_index` to pass to [`Slide::add_chart`] so the new chart's parts
+    /// take names no chart or embedded workbook of this deck uses.
+    ///
+    /// A chart index names the chart part (`/ppt/charts/chart{n}.xml`) and its
+    /// workbook; reusing one replaces another chart's data when the deck is saved.
+    ///
+    /// ```
+    /// use zavora_slide::{ChartKind, ChartSpec, Emu, Layout, Presentation};
+    ///
+    /// let mut deck = Presentation::new();
+    /// deck.add_slide(Layout::Blank);
+    /// let spec = ChartSpec {
+    ///     kind: ChartKind::ClusteredColumn,
+    ///     categories: vec!["Q1".into(), "Q2".into()],
+    ///     series: vec![("Revenue".into(), vec![1.0, 2.0])],
+    ///     title: None,
+    ///     legend_position: None,
+    ///     data_labels: false,
+    /// };
+    /// for _ in 0..2 {
+    ///     let index = deck.next_chart_index();
+    ///     deck.slide_mut(0)?
+    ///         .add_chart(&spec, Emu(0), Emu(0), Emu(914_400), Emu(914_400), index)?;
+    /// }
+    /// assert_eq!(deck.next_chart_index(), 3);
+    /// # Ok::<(), zavora_slide::SlideError>(())
+    /// ```
+    pub fn next_chart_index(&self) -> usize {
+        let number = |part: &str| {
+            let part = part.trim_start_matches('/');
+            part.strip_prefix("ppt/charts/chart")
+                .and_then(|rest| rest.strip_suffix(".xml"))
+                .or_else(|| {
+                    part.strip_prefix("ppt/embeddings/Microsoft_Excel_Worksheet")
+                        .and_then(|rest| rest.strip_suffix(".xlsx"))
+                })
+                .and_then(|n| n.parse::<usize>().ok())
+        };
+        let in_source = self
+            .source
+            .iter()
+            .flat_map(|pkg| pkg.part_names())
+            .filter_map(number);
+        let added = self
+            .slides
+            .iter()
+            .flat_map(|slide| &slide.charts)
+            .flat_map(|chart| [number(&chart.part_path), number(&chart.workbook_path)])
+            .flatten();
+        in_source
+            .chain(added)
+            .max()
+            .map_or(1, |highest| highest + 1)
+    }
+
+    /// Make a click on the shape at `shape_idx` of slide `slide` jump to slide
+    /// `target` in slide show.
+    ///
+    /// The relationship to the target slide is added to the slide's `.rels`
+    /// when the deck is saved.
+    ///
+    /// ```no_run
+    /// use zavora_slide::Presentation;
+    ///
+    /// let mut deck = Presentation::open("deck.pptx")?;
+    /// deck.set_shape_jump(0, 1, 3)?; // shape 1 on the first slide opens the fourth
+    /// deck.save("deck.pptx")?;
+    /// # Ok::<(), zavora_slide::SlideError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlideError::NotFound`] when either slide index is out of range,
+    /// [`SlideError::Unsupported`] when either slide was not opened from a file,
+    /// and [`SlideError::InvalidInput`] when there is no shape at `shape_idx`.
+    pub fn set_shape_jump(&mut self, slide: usize, shape_idx: usize, target: usize) -> Result<()> {
+        let target_part = self
+            .slides
+            .get(target)
+            .ok_or_else(|| SlideError::NotFound(format!("target slide index {target}")))?
+            .source_part
+            .clone()
+            .ok_or_else(|| {
+                SlideError::Unsupported(
+                    "a jump target must be a slide opened from a file; save and reopen the deck"
+                        .into(),
+                )
+            })?;
+        self.slide_mut(slide)?
+            .set_shape_jump(shape_idx, &target_part)
+    }
+
     /// Read-only borrow of a slide (does not invalidate the source package).
     pub fn slide(&self, idx: usize) -> Result<crate::slide::SlideRef<'_>> {
         let (cx, cy) = (self.pres.slide_size.cx, self.pres.slide_size.cy);
@@ -689,6 +810,38 @@ impl Presentation {
 
         if self.reordered {
             self.apply_reorder(&mut pkg)?;
+        }
+
+        // The relationships surgical links point at. Added last, so a duplicated slide whose
+        // rels were just cloned from its original keeps the links made on the copy.
+        for slide in &self.slides {
+            let Some(part) = &slide.source_part else {
+                continue;
+            };
+            if slide.pending_rels.is_empty() || pkg.get_part(part).is_none() {
+                continue;
+            }
+            let rels = pkg.get_or_create_part_rels(part);
+            for pending in &slide.pending_rels {
+                if rels.get_by_id(pending.r_id()).is_some() {
+                    continue;
+                }
+                match pending {
+                    crate::slide::PendingRel::Hyperlink { r_id, url } => {
+                        rels.add_with_id(r_id, rel_types::HYPERLINK, url);
+                        if let Some(rel) = rels.items.iter_mut().find(|rel| &rel.id == r_id) {
+                            rel.target_mode = Some("External".to_string());
+                        }
+                    }
+                    crate::slide::PendingRel::Slide { r_id, part: target } => {
+                        rels.add_with_id(
+                            r_id,
+                            rel_types::SLIDE,
+                            &relative_part_target(part, target),
+                        );
+                    }
+                }
+            }
         }
         Ok(Some(pkg))
     }
@@ -1105,6 +1258,23 @@ fn blank_slide_xml() -> Vec<u8> {
 
 /// Normalize a part path by resolving `..` segments.
 /// E.g. `/ppt/slides/../notesSlides/notesSlide1.xml` → `/ppt/notesSlides/notesSlide1.xml`.
+/// The target of a relationship from part `from` to part `to`, relative to `from`'s folder:
+/// "/ppt/slides/slide3.xml" to "/ppt/slides/slide1.xml" is "slide1.xml".
+fn relative_part_target(from: &str, to: &str) -> String {
+    let from_dirs: Vec<&str> = from.trim_start_matches('/').split('/').collect();
+    let from_dirs = &from_dirs[..from_dirs.len().saturating_sub(1)];
+    let to_segments: Vec<&str> = to.trim_start_matches('/').split('/').collect();
+    let common = from_dirs
+        .iter()
+        .zip(&to_segments)
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(to_segments.len().saturating_sub(1));
+    let mut target: Vec<&str> = vec![".."; from_dirs.len() - common];
+    target.extend(&to_segments[common..]);
+    target.join("/")
+}
+
 fn normalize_part_path(path: &str) -> String {
     let mut segments: Vec<&str> = Vec::new();
     for seg in path.split('/') {
@@ -1121,6 +1291,22 @@ fn normalize_part_path(path: &str) -> String {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relationship_targets_are_relative_to_the_source_folder() {
+        assert_eq!(
+            relative_part_target("/ppt/slides/slide3.xml", "/ppt/slides/slide1.xml"),
+            "slide1.xml"
+        );
+        assert_eq!(
+            relative_part_target("/ppt/slides/slide1.xml", "/ppt/media/image1.png"),
+            "../media/image1.png"
+        );
+        assert_eq!(
+            relative_part_target("/ppt/presentation.xml", "/ppt/slides/slide1.xml"),
+            "slides/slide1.xml"
+        );
+    }
 
     #[test]
     fn new_is_blank() {
@@ -1192,6 +1378,47 @@ mod tests {
 /// The key is the placeholder's type and, where it has one, its index — "body/1" and "body/2" are
 /// two different boxes on a comparison layout and putting both in the same place would draw one over
 /// the other.
+/// What every slide on one layout shares: where its placeholders go and its theme's colours.
+struct SharedLayout {
+    boxes: std::sync::Arc<std::collections::HashMap<String, (i64, i64, i64, i64)>>,
+    theme_colours: std::sync::Arc<std::collections::HashMap<String, String>>,
+}
+
+/// Read a layout's placeholder boxes — the master's first, so anything the layout states of its
+/// own wins — and the colours of the theme its master points at.
+fn read_layout(pkg: &OpcPackage, layout_path: &str) -> SharedLayout {
+    let mut boxes = std::collections::HashMap::new();
+    let mut colours = std::collections::HashMap::new();
+    let master_path = pkg
+        .get_part_rels(layout_path)
+        .and_then(|rels| rels.get_by_type(rel_types::SLIDE_MASTER))
+        .map(|rel| normalize_part_path(&OpcPackage::resolve_rel_target(layout_path, &rel.target)));
+    if let Some(master_path) = &master_path {
+        if let Some(bytes) = pkg.get_part(master_path) {
+            boxes.extend(placeholder_boxes(bytes));
+        }
+        if let Some(theme_rel) = pkg
+            .get_part_rels(master_path)
+            .and_then(|rels| rels.get_by_type(rel_types::THEME))
+        {
+            let theme_path = normalize_part_path(&OpcPackage::resolve_rel_target(
+                master_path,
+                &theme_rel.target,
+            ));
+            if let Some(bytes) = pkg.get_part(&theme_path) {
+                colours = theme_colours(bytes);
+            }
+        }
+    }
+    if let Some(bytes) = pkg.get_part(layout_path) {
+        boxes.extend(placeholder_boxes(bytes));
+    }
+    SharedLayout {
+        boxes: std::sync::Arc::new(boxes),
+        theme_colours: std::sync::Arc::new(colours),
+    }
+}
+
 fn placeholder_boxes(xml: &[u8]) -> std::collections::HashMap<String, (i64, i64, i64, i64)> {
     let mut boxes = std::collections::HashMap::new();
     let Ok(dom) = zavora_slide_oxml::Document::parse(xml) else {

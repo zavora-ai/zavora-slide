@@ -379,3 +379,105 @@ fn corpus_hyperlinks_properties_notes_round_trip() {
     assert!(final_xml.contains("rId30"), "run hyperlink rId persisted");
     assert!(final_xml.contains("rId31"), "click action rId persisted");
 }
+
+// ===========================================================================
+// High-level links carry their relationships into the saved package
+// ===========================================================================
+
+/// The relationship `r_id` names in the slide's `.rels`, as (type, target, mode).
+fn rel_of(pkg: &OpcPackage, part: &str, r_id: &str) -> (String, String, Option<String>) {
+    let rel = pkg
+        .get_part_rels(part)
+        .and_then(|rels| rels.get_by_id(r_id))
+        .unwrap_or_else(|| panic!("{part} has no relationship {r_id}"));
+    (
+        rel.rel_type.clone(),
+        rel.target.clone(),
+        rel.target_mode.clone(),
+    )
+}
+
+/// Every `r:id` an `<a:hlinkClick>` in `xml` names.
+fn hlink_ids(xml: &str) -> Vec<String> {
+    xml.split("<a:hlinkClick ")
+        .skip(1)
+        .filter_map(|rest| {
+            let start = rest.find("r:id=\"")? + 6;
+            let end = rest[start..].find('"')? + start;
+            Some(rest[start..end].to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn links_set_through_the_slide_api_resolve_in_the_saved_package() {
+    let mut deck = Presentation::open(SAMPLE).unwrap();
+    {
+        let mut slide = deck.slide_mut(0).unwrap();
+        slide
+            .set_run_hyperlink(0, 0, 0, "https://example.com/run")
+            .unwrap();
+        slide
+            .set_shape_hyperlink(1, "https://example.com/shape")
+            .unwrap();
+    }
+    deck.set_shape_jump(1, 0, 2).unwrap();
+
+    let saved = reopen(deck.save_to_buffer().unwrap());
+
+    let first =
+        String::from_utf8(saved.get_part("/ppt/slides/slide1.xml").unwrap().to_vec()).unwrap();
+    let ids = hlink_ids(&first);
+    assert_eq!(ids.len(), 2, "{first}");
+    let hyperlink = zavora_slide_opc::rel_types::HYPERLINK.to_string();
+    let external = Some("External".to_string());
+    assert_eq!(
+        rel_of(&saved, "/ppt/slides/slide1.xml", &ids[0]),
+        (
+            hyperlink.clone(),
+            "https://example.com/run".into(),
+            external.clone()
+        )
+    );
+    assert_eq!(
+        rel_of(&saved, "/ppt/slides/slide1.xml", &ids[1]),
+        (hyperlink, "https://example.com/shape".into(), external)
+    );
+    // The layout link the slide opened with is still there and still rId1.
+    assert_eq!(
+        rel_of(&saved, "/ppt/slides/slide1.xml", "rId1").0,
+        zavora_slide_opc::rel_types::SLIDE_LAYOUT
+    );
+
+    let second =
+        String::from_utf8(saved.get_part("/ppt/slides/slide2.xml").unwrap().to_vec()).unwrap();
+    let jump = hlink_ids(&second);
+    assert_eq!(jump.len(), 1, "{second}");
+    assert!(second.contains("ppaction://hlinksldjump"));
+    assert_eq!(
+        rel_of(&saved, "/ppt/slides/slide2.xml", &jump[0]),
+        (
+            zavora_slide_opc::rel_types::SLIDE.to_string(),
+            "slide3.xml".into(),
+            None
+        )
+    );
+}
+
+#[test]
+fn a_jump_needs_a_target_that_exists_in_a_file() {
+    let mut opened = Presentation::open(SAMPLE).unwrap();
+    let past_the_end = opened.slide_count();
+    assert!(matches!(
+        opened.set_shape_jump(0, 0, past_the_end),
+        Err(zavora_slide::SlideError::NotFound(_))
+    ));
+
+    let mut built = Presentation::new();
+    built.add_slide(Layout::Blank);
+    built.add_slide(Layout::Blank);
+    assert!(matches!(
+        built.set_shape_jump(0, 0, 1),
+        Err(zavora_slide::SlideError::Unsupported(_))
+    ));
+}

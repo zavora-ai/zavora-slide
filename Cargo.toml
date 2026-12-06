@@ -15,7 +15,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.94.1"
@@ -27,13 +27,13 @@ categories = ["parser-implementations", "rendering"]
 
 [workspace.dependencies]
 # Internal crates
-zavora-slide-opc = { path = "crates/zavora-slide-opc", version = "0.1.1" }
-zavora-slide-oxml = { path = "crates/zavora-slide-oxml", version = "0.1.1" }
-zavora-slide = { path = "crates/zavora-slide", version = "0.1.1" }
-zavora-slide-layout = { path = "crates/zavora-slide-layout", version = "0.1.1" }
-zavora-slide-render = { path = "crates/zavora-slide-render", version = "0.1.1" }
-zavora-slide-pdf = { path = "crates/zavora-slide-pdf", version = "0.1.1" }
-zavora-slide-xlsx = { path = "crates/zavora-slide-xlsx", version = "0.1.1" }
+zavora-slide-opc = { path = "crates/zavora-slide-opc", version = "0.2.0" }
+zavora-slide-oxml = { path = "crates/zavora-slide-oxml", version = "0.2.0" }
+zavora-slide = { path = "crates/zavora-slide", version = "0.2.0" }
+zavora-slide-layout = { path = "crates/zavora-slide-layout", version = "0.2.0" }
+zavora-slide-render = { path = "crates/zavora-slide-render", version = "0.2.0" }
+zavora-slide-pdf = { path = "crates/zavora-slide-pdf", version = "0.2.0" }
+zavora-slide-xlsx = { path = "crates/zavora-slide-xlsx", version = "0.2.0" }
 
 # External dependencies
 zip = { version = "9.1", default-features = false, features = ["deflate"] }

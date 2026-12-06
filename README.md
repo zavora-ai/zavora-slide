@@ -49,8 +49,36 @@ std::fs::write("review.png", png)?;
 
 ```toml
 [dependencies]
-zavora-slide = "0.1"
+zavora-slide = "0.2"
 ```
+
+## Untrusted files
+
+Opening a package reads it within `PackageLimits`: by default 20,000 entries,
+512 MiB per part and 2 GiB decompressed in total, counted as the bytes are
+inflated rather than as the archive declares them. A service that opens
+uploaded decks sets tighter bounds:
+
+```rust
+use zavora_slide::{PackageLimits, Presentation};
+
+let limits = PackageLimits {
+    max_part_size: 64 * 1024 * 1024,
+    max_total_size: 256 * 1024 * 1024,
+    ..PackageLimits::default()
+};
+let deck = Presentation::open_with_limits("upload.pptx", &limits)?;
+# Ok::<(), zavora_slide::SlideError>(())
+```
+
+| Hostile input | Behaviour |
+|---|---|
+| ZIP bomb, oversized part, too many entries | `OpcError::LimitExceeded` before the bytes are held |
+| A slide part listed twice in `presentation.xml` | `SlideError::InvalidInput` |
+| A picture many slides share | Held once, not once per slide |
+| An external (`TargetMode="External"`) picture link | Never read or fetched; nothing is drawn |
+| DTD-declared entities | Left unexpanded |
+| An image file whose content is not PNG or JPEG | `SlideError::InvalidInput`, whatever its extension |
 
 ## Crate architecture
 

@@ -27,6 +27,11 @@ pub enum OpcError {
 
     #[error("UTF-8 error: {0}")]
     Utf8(#[from] std::str::Utf8Error),
+
+    #[error(
+        "package limit exceeded: {0}. Raise PackageLimits only for a file from a trusted source"
+    )]
+    LimitExceeded(String),
 }
 
 pub type Result<T> = std::result::Result<T, OpcError>;

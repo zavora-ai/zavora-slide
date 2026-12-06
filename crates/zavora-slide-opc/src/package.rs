@@ -21,6 +21,57 @@ pub struct PackagePart {
     pub data: Vec<u8>,
 }
 
+/// Bounds applied while reading a package, so a small hostile archive cannot
+/// expand into unbounded memory (a ZIP bomb) or an unbounded number of parts.
+///
+/// Sizes count decompressed bytes as they are read; the sizes an archive
+/// declares in its headers are not trusted.
+///
+/// ```
+/// use zavora_slide_opc::PackageLimits;
+///
+/// let strict = PackageLimits {
+///     max_total_size: 64 * 1024 * 1024,
+///     ..PackageLimits::default()
+/// };
+/// assert!(strict.max_total_size < PackageLimits::default().max_total_size);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackageLimits {
+    /// Most entries the archive may contain, directories included.
+    pub max_entries: usize,
+    /// Most decompressed bytes a single part may hold.
+    pub max_part_size: u64,
+    /// Most decompressed bytes all parts together may hold.
+    pub max_total_size: u64,
+}
+
+impl PackageLimits {
+    /// The limits [`OpcPackage::open`] and [`OpcPackage::from_reader`] apply:
+    /// 20,000 entries, 512 MiB per part and 2 GiB in total. Real decks,
+    /// embedded video included, sit well inside them.
+    pub const DEFAULT: Self = Self {
+        max_entries: 20_000,
+        max_part_size: 512 * 1024 * 1024,
+        max_total_size: 2 * 1024 * 1024 * 1024,
+    };
+
+    /// No bounds at all. Use only for archives from a trusted source.
+    pub const fn unlimited() -> Self {
+        Self {
+            max_entries: usize::MAX,
+            max_part_size: u64::MAX,
+            max_total_size: u64::MAX,
+        }
+    }
+}
+
+impl Default for PackageLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// An in-memory representation of an OPC package (ZIP archive).
 #[derive(Debug, Clone)]
 pub struct OpcPackage {
@@ -36,25 +87,66 @@ pub struct OpcPackage {
 }
 
 impl OpcPackage {
-    /// Open an OPC package from a file path.
+    /// Open an OPC package from a file path, within [`PackageLimits::DEFAULT`].
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let file = std::fs::File::open(path)?;
         Self::from_reader(file)
     }
 
-    /// Open an OPC package from any reader that implements Read + Seek.
+    /// Open an OPC package from any reader that implements Read + Seek, within
+    /// [`PackageLimits::DEFAULT`].
     pub fn from_reader<R: Read + Seek>(reader: R) -> Result<Self> {
+        Self::from_reader_with_limits(reader, &PackageLimits::DEFAULT)
+    }
+
+    /// Open an OPC package, refusing archives that exceed `limits`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpcError::LimitExceeded`] when the archive has more entries,
+    /// or decompresses to more bytes, than `limits` allows, and the usual ZIP,
+    /// I/O and XML errors otherwise.
+    pub fn from_reader_with_limits<R: Read + Seek>(
+        reader: R,
+        limits: &PackageLimits,
+    ) -> Result<Self> {
         let mut archive = ZipArchive::new(reader)?;
+        if archive.len() > limits.max_entries {
+            return Err(OpcError::LimitExceeded(format!(
+                "the archive has {} entries; the limit is {}",
+                archive.len(),
+                limits.max_entries
+            )));
+        }
         let mut raw_parts: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut total: u64 = 0;
 
         for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
+            let entry = archive.by_index(i)?;
             if entry.is_dir() {
                 continue;
             }
             let name = entry.name()?.into_owned();
+            let budget = limits.max_part_size.min(limits.max_total_size - total);
+            // One byte past the budget is read so an entry that lies about its
+            // size is caught by what it yields, not by what it declares.
             let mut data = Vec::new();
-            entry.read_to_end(&mut data)?;
+            entry
+                .take(budget.saturating_add(1))
+                .read_to_end(&mut data)?;
+            let size = data.len() as u64;
+            if size > budget {
+                let which = if size > limits.max_part_size {
+                    format!("part '{name}' exceeds {} bytes", limits.max_part_size)
+                } else {
+                    format!(
+                        "the package exceeds {} decompressed bytes",
+                        limits.max_total_size
+                    )
+                };
+                return Err(OpcError::LimitExceeded(which));
+            }
+            total += size;
             raw_parts.insert(name, data);
         }
 
@@ -84,17 +176,19 @@ impl OpcPackage {
             }
         }
 
+        // Parts move out of `raw_parts` rather than being copied, so reading a
+        // package holds each part's bytes once.
         let mut parts = HashMap::new();
-        for (name, data) in &raw_parts {
+        for (name, data) in raw_parts {
             if name == "[Content_Types].xml" || name == "_rels/.rels" || name.ends_with(".rels") {
                 continue;
             }
             let normalized = if name.starts_with('/') {
-                name.clone()
+                name
             } else {
                 format!("/{name}")
             };
-            parts.insert(normalized, data.clone());
+            parts.insert(normalized, data);
         }
 
         Ok(OpcPackage {
@@ -307,5 +401,80 @@ mod tests {
         );
         // Iteration sees the presentation part.
         assert!(pkg2.part_names().any(|n| n == "/ppt/presentation.xml"));
+    }
+
+    /// A package whose single media part is `size` zero bytes: deflate shrinks
+    /// it to a few hundred bytes, the shape of a ZIP bomb.
+    fn package_with_part_of(size: usize) -> Vec<u8> {
+        let mut pkg = OpcPackage::new_pptx();
+        pkg.set_part("/ppt/presentation.xml", b"<presentation/>".to_vec());
+        pkg.set_part("/ppt/media/bomb.bin", vec![0u8; size]);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        pkg.write_to(&mut buf).unwrap();
+        buf.into_inner()
+    }
+
+    fn limit_error(bytes: Vec<u8>, limits: PackageLimits) -> String {
+        match OpcPackage::from_reader_with_limits(std::io::Cursor::new(bytes), &limits) {
+            Err(OpcError::LimitExceeded(message)) => message,
+            Err(other) => panic!("expected LimitExceeded, got {other}"),
+            Ok(_) => panic!("expected LimitExceeded, the package opened"),
+        }
+    }
+
+    #[test]
+    fn oversized_part_is_refused_before_it_is_held() {
+        let bytes = package_with_part_of(4 * 1024 * 1024);
+        assert!(bytes.len() < 64 * 1024, "the archive itself stays small");
+        let message = limit_error(
+            bytes,
+            PackageLimits {
+                max_part_size: 1024 * 1024,
+                ..PackageLimits::DEFAULT
+            },
+        );
+        assert!(message.contains("bomb.bin"), "{message}");
+    }
+
+    #[test]
+    fn total_decompressed_size_is_bounded() {
+        let message = limit_error(
+            package_with_part_of(2 * 1024 * 1024),
+            PackageLimits {
+                max_total_size: 1024 * 1024,
+                ..PackageLimits::DEFAULT
+            },
+        );
+        assert!(message.contains("decompressed bytes"), "{message}");
+    }
+
+    #[test]
+    fn entry_count_is_bounded() {
+        let message = limit_error(
+            package_with_part_of(16),
+            PackageLimits {
+                max_entries: 2,
+                ..PackageLimits::DEFAULT
+            },
+        );
+        assert!(message.contains("entries"), "{message}");
+    }
+
+    #[test]
+    fn a_package_inside_its_limits_opens_whole() {
+        let bytes = package_with_part_of(1024 * 1024);
+        let pkg = OpcPackage::from_reader_with_limits(
+            std::io::Cursor::new(bytes),
+            &PackageLimits {
+                max_part_size: 1024 * 1024,
+                max_total_size: 2 * 1024 * 1024,
+                max_entries: 16,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            pkg.get_part("/ppt/media/bomb.bin").unwrap().len(),
+            1024 * 1024
+        );
     }
 }

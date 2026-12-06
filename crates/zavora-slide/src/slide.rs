@@ -71,6 +71,10 @@ pub enum ImageSrc {
 }
 
 /// Resolve an [`ImageSrc`] to (bytes, lowercased ext), validating the type.
+///
+/// The bytes decide the type, not the name: data is embedded only when it is a
+/// PNG or JPEG image, and the extension written to the package is the one its
+/// content calls for.
 fn read_image(src: ImageSrc) -> Result<(Vec<u8>, String)> {
     let (data, ext) = match src {
         ImageSrc::Path(p) => {
@@ -79,16 +83,41 @@ fn read_image(src: ImageSrc) -> Result<(Vec<u8>, String)> {
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_ascii_lowercase())
                 .ok_or_else(|| SlideError::InvalidInput("image path has no extension".into()))?;
+            check_image_ext(&ext)?;
+            // A FIFO or device named like an image would block the read or never end it.
+            if !std::fs::metadata(&p)?.is_file() {
+                return Err(SlideError::InvalidInput(format!(
+                    "image path '{}' is not a regular file",
+                    p.display()
+                )));
+            }
             (std::fs::read(&p)?, ext)
         }
         ImageSrc::Bytes { data, ext } => (data, ext.to_ascii_lowercase()),
     };
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
-        return Err(SlideError::InvalidInput(format!(
-            "unsupported image type '{ext}'"
-        )));
-    }
+    check_image_ext(&ext)?;
+    let ext = match ImageFormat::detect(&data) {
+        Some(ImageFormat::Png) => "png".to_string(),
+        Some(ImageFormat::Jpeg) if ext == "png" => "jpeg".to_string(),
+        Some(ImageFormat::Jpeg) => ext,
+        Some(ImageFormat::Gif) | None => {
+            return Err(SlideError::InvalidInput(format!(
+                "the image data is not a PNG or JPEG image (declared as '{ext}'); \
+                 convert it to PNG or JPEG first"
+            )));
+        }
+    };
     Ok((data, ext))
+}
+
+fn check_image_ext(ext: &str) -> Result<()> {
+    if matches!(ext, "png" | "jpg" | "jpeg") {
+        Ok(())
+    } else {
+        Err(SlideError::InvalidInput(format!(
+            "unsupported image type '{ext}'"
+        )))
+    }
 }
 
 /// Supported image formats for surgical insert (Req 10.4).
@@ -301,22 +330,25 @@ pub struct SlideData {
     /// The pictures this slide references, by the relationship id its shapes name.
     ///
     /// Kept at open, because drawing the slide needs the bytes and the package is not held past
-    /// then. Without it a slide whose content is a picture drew as nothing at all.
-    pub(crate) media: std::collections::HashMap<String, Vec<u8>>,
+    /// then. Without it a slide whose content is a picture drew as nothing at all. Shared, so a
+    /// picture many slides point at is held once rather than once per slide.
+    pub(crate) media: std::collections::HashMap<String, std::sync::Arc<[u8]>>,
     /// Where the layout puts each placeholder: "title", "body/1" and so on, to the box the layout
     /// gives it.
     ///
     /// A placeholder on a slide usually states no geometry of its own — PowerPoint reads it from the
     /// layout, and so does every other tool that renders the file correctly. Guessing instead puts
     /// a title where a title usually goes, which is right often enough to look plausible and wrong
-    /// often enough to matter. Taken when the package is open, because it is not kept.
-    pub(crate) layout_boxes: std::collections::HashMap<String, (i64, i64, i64, i64)>,
+    /// often enough to matter. Taken when the package is open, because it is not kept, and shared
+    /// by every slide on the same layout.
+    pub(crate) layout_boxes:
+        std::sync::Arc<std::collections::HashMap<String, (i64, i64, i64, i64)>>,
     /// The theme's colours by the names a slide calls them: "accent1", "lt1", "tx2".
     ///
     /// Nearly half the colours in a real deck are stated this way rather than as a hex value, and a
     /// colour that is not resolved is drawn black — which is how a white title on a dark band came
-    /// out black on black, and why nobody could read it.
-    pub(crate) theme_colours: std::collections::HashMap<String, String>,
+    /// out black on black, and why nobody could read it. Shared by every slide on the same theme.
+    pub(crate) theme_colours: std::sync::Arc<std::collections::HashMap<String, String>>,
     /// Editable DOM of the notes-slide part when opened from an existing deck.
     /// Notes edits mutate this tree in place; save serializes only the notes part
     /// (surgical, no full rebuild). `None` when the slide has no notes part.
@@ -334,8 +366,31 @@ pub struct SlideData {
     pub(crate) chart_frames: Vec<String>,
     /// Chart placeholders for rendering: bounding box + optional title.
     pub(crate) chart_placeholders: Vec<ChartPlaceholder>,
+    /// The relationship ids the slide's `.rels` held when it was opened, so a link added by
+    /// a surgical edit takes an id no existing relationship uses.
+    pub(crate) rel_ids: std::collections::HashSet<String>,
+    /// Relationships that surgical edits point at and the save adds to the slide's `.rels`:
+    /// without them a link's `r:id` names nothing and PowerPoint offers to repair the file.
+    pub(crate) pending_rels: Vec<PendingRel>,
     /// Next shape id (group shape is id 1, so authored shapes start at 2).
     next_id: u32,
+}
+
+/// A relationship a surgical edit introduced, added to the slide's `.rels` on save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingRel {
+    /// An external hyperlink, as a run's or a shape's click target.
+    Hyperlink { r_id: String, url: String },
+    /// Another slide of the deck, by its part name, as a jump target.
+    Slide { r_id: String, part: String },
+}
+
+impl PendingRel {
+    pub(crate) fn r_id(&self) -> &str {
+        match self {
+            PendingRel::Hyperlink { r_id, .. } | PendingRel::Slide { r_id, .. } => r_id,
+        }
+    }
 }
 
 /// A registered media part, keyed by content hash for deduplication.
@@ -355,8 +410,8 @@ impl SlideData {
             shapes: Vec::new(),
             images: Vec::new(),
             media: std::collections::HashMap::new(),
-            layout_boxes: std::collections::HashMap::new(),
-            theme_colours: std::collections::HashMap::new(),
+            layout_boxes: Default::default(),
+            theme_colours: Default::default(),
             tables: Vec::new(),
             notes: None,
             background: None,
@@ -372,6 +427,8 @@ impl SlideData {
             charts: Vec::new(),
             chart_frames: Vec::new(),
             chart_placeholders: Vec::new(),
+            rel_ids: std::collections::HashSet::new(),
+            pending_rels: Vec::new(),
             next_id: 2,
         }
     }
@@ -380,6 +437,24 @@ impl SlideData {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    /// A relationship id no relationship of this slide uses: past every numeric id it opened
+    /// with or has added since, and above the ids a media re-author assigns (`rId1`, `rId10`…).
+    fn next_rel_id(&self) -> String {
+        let numeric = |id: &str| id.strip_prefix("rId").and_then(|n| n.parse::<u32>().ok());
+        let highest = self
+            .rel_ids
+            .iter()
+            .filter_map(|id| numeric(id))
+            .chain(
+                self.pending_rels
+                    .iter()
+                    .filter_map(|rel| numeric(rel.r_id())),
+            )
+            .max()
+            .unwrap_or(0);
+        format!("rId{}", highest.max(999) + 1)
     }
 
     /// Test helper: whether this slide has a parsed notes DOM.
@@ -433,7 +508,7 @@ impl SlideData {
 
     /// Where the layout puts each placeholder, for drawing.
     fn layout_boxes_for_scene(&self) -> std::collections::HashMap<String, (i64, i64, i64, i64)> {
-        self.layout_boxes.clone()
+        self.layout_boxes.as_ref().clone()
     }
 
     /// Build a render-ready [`Scene`](zavora_slide_layout::Scene) from this slide's content.
@@ -451,7 +526,7 @@ impl SlideData {
                 dom,
                 width_emu,
                 height_emu,
-                &|embed| media.get(embed).cloned(),
+                &|embed| media.get(embed).map(|bytes| bytes.to_vec()),
                 &|kind, index| {
                     // By type and index first, then by type alone, then by index alone: a slide can
                     // name a placeholder any of those three ways and the layout may key it another.
@@ -1368,6 +1443,15 @@ impl Slide<'_> {
 
     // ─── Hyperlink / click action / footer ────────────────────────────────
 
+    /// Make the run at (`shape_idx`, `para_idx`, `run_idx`) a link to `url`.
+    ///
+    /// The external relationship the link needs is added to the slide's `.rels`
+    /// when the deck is saved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlideError::Unsupported`] for a slide not opened from a file,
+    /// and [`SlideError::InvalidInput`] when the indices name no run.
     pub fn set_run_hyperlink(
         &mut self,
         shape_idx: usize,
@@ -1375,14 +1459,70 @@ impl Slide<'_> {
         run_idx: usize,
         url: &str,
     ) -> Result<()> {
+        let r_id = self.data.next_rel_id();
         let dom = self.data.dom.as_mut().ok_or_else(|| {
             SlideError::Unsupported("set_run_hyperlink requires an opened slide".into())
         })?;
-        let r_id = format!("rId{}", shape_idx * 100 + para_idx * 10 + run_idx + 900);
         dom.set_run_hyperlink(shape_idx, para_idx, run_idx, url, &r_id)
-            .map_err(|e| SlideError::InvalidInput(e.to_string()))
+            .map_err(|e| SlideError::InvalidInput(e.to_string()))?;
+        self.data.pending_rels.push(PendingRel::Hyperlink {
+            r_id,
+            url: url.to_string(),
+        });
+        Ok(())
     }
 
+    /// Make a click on the shape at `shape_idx` open `url`.
+    ///
+    /// The external relationship the link needs is added to the slide's `.rels`
+    /// when the deck is saved.
+    ///
+    /// ```no_run
+    /// use zavora_slide::Presentation;
+    ///
+    /// let mut deck = Presentation::open("deck.pptx")?;
+    /// deck.slide_mut(0)?.set_shape_hyperlink(1, "https://example.com")?;
+    /// deck.save("deck.pptx")?;
+    /// # Ok::<(), zavora_slide::SlideError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlideError::Unsupported`] for a slide not opened from a file,
+    /// and [`SlideError::InvalidInput`] when there is no shape at `shape_idx`.
+    pub fn set_shape_hyperlink(&mut self, shape_idx: usize, url: &str) -> Result<()> {
+        let r_id = self.data.next_rel_id();
+        self.set_shape_click_action(
+            shape_idx,
+            &zavora_slide_oxml::ClickAction::ExternalUrl { r_id: r_id.clone() },
+        )?;
+        self.data.pending_rels.push(PendingRel::Hyperlink {
+            r_id,
+            url: url.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Point a click on the shape at `shape_idx` at the slide stored in `part`.
+    pub(crate) fn set_shape_jump(&mut self, shape_idx: usize, part: &str) -> Result<()> {
+        let r_id = self.data.next_rel_id();
+        self.set_shape_click_action(
+            shape_idx,
+            &zavora_slide_oxml::ClickAction::JumpToSlide {
+                r_id: r_id.clone(),
+                action: "ppaction://hlinksldjump".into(),
+            },
+        )?;
+        self.data.pending_rels.push(PendingRel::Slide {
+            r_id,
+            part: part.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Set a raw click action whose relationship the caller adds to the slide's
+    /// `.rels` itself; [`Slide::set_shape_hyperlink`] and
+    /// [`Presentation::set_shape_jump`](crate::Presentation::set_shape_jump) add theirs.
     pub fn set_shape_click_action(
         &mut self,
         shape_idx: usize,
@@ -1952,13 +2092,16 @@ mod tests {
         assert!(xml.contains("<a:stretch>"));
     }
 
+    /// The PNG signature: enough for the content check, which reads magic bytes.
+    const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
     #[test]
     fn add_image_from_bytes_emits_pic() {
         let mut d = SlideData::new();
         slide(&mut d)
             .add_image(
                 ImageSrc::Bytes {
-                    data: vec![1, 2, 3],
+                    data: PNG_MAGIC.to_vec(),
                     ext: "PNG".into(),
                 },
                 Emu::inches(1.0),
@@ -1973,6 +2116,75 @@ mod tests {
         let xml = String::from_utf8(d.to_xml()).unwrap();
         assert!(xml.contains("<p:pic>"));
         assert!(xml.contains("r:embed=\"rId10\""));
+    }
+
+    #[test]
+    fn add_image_rejects_content_that_is_not_an_image() {
+        // A file renamed to .png is not a picture: embedding it would copy whatever it holds
+        // (a key, a password file) into a deck that is then shared.
+        let dir = std::env::temp_dir().join(format!("zslide-not-an-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let disguised = dir.join("id_rsa.png");
+        std::fs::write(&disguised, b"-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+
+        let mut d = SlideData::new();
+        let from_path = slide(&mut d).add_image(
+            ImageSrc::Path(disguised),
+            Emu::inches(0.0),
+            Emu::inches(0.0),
+            Emu::inches(1.0),
+            Emu::inches(1.0),
+        );
+        let from_bytes = slide(&mut d).set_background_image(ImageSrc::Bytes {
+            data: b"plain text".to_vec(),
+            ext: "jpg".into(),
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(
+            matches!(&from_path, Err(SlideError::InvalidInput(m)) if m.contains("not a PNG or JPEG")),
+            "{from_path:?}"
+        );
+        assert!(from_bytes.is_err());
+        assert!(d.images.is_empty() && d.background.is_none());
+    }
+
+    #[test]
+    fn image_extension_follows_content() {
+        let mut d = SlideData::new();
+        slide(&mut d)
+            .add_image(
+                ImageSrc::Bytes {
+                    data: vec![0xFF, 0xD8, 0xFF, 0xE0],
+                    ext: "png".into(),
+                },
+                Emu::inches(0.0),
+                Emu::inches(0.0),
+                Emu::inches(1.0),
+                Emu::inches(1.0),
+            )
+            .unwrap();
+        assert_eq!(d.images[0].ext, "jpeg");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_path_must_be_a_regular_file() {
+        let mut d = SlideData::new();
+        let dir = std::env::temp_dir().join(format!("zslide-dir-image-{}.png", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = slide(&mut d).add_image(
+            ImageSrc::Path(dir.clone()),
+            Emu::inches(0.0),
+            Emu::inches(0.0),
+            Emu::inches(1.0),
+            Emu::inches(1.0),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            matches!(&r, Err(SlideError::InvalidInput(m)) if m.contains("not a regular file")),
+            "{r:?}"
+        );
     }
 
     #[test]

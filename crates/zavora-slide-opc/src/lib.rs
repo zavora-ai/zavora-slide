@@ -13,5 +13,5 @@ pub mod relationship;
 
 pub use content_types::{ContentType, ContentTypes};
 pub use error::{OpcError, Result};
-pub use package::{OpcPackage, PackagePart};
+pub use package::{OpcPackage, PackageLimits, PackagePart};
 pub use relationship::{Relationship, Relationships, rel_types};

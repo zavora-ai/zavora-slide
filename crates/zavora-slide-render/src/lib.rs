@@ -438,19 +438,30 @@ pub fn scene_to_png(scene: &Scene, target_px_w: u32) -> Result<Vec<u8>, RenderEr
 /// (Arial-metric-compatible) is embedded and set as the default sans-serif, so
 /// text rasterizes even on hosts with no installed fonts. System fonts are also
 /// loaded so named families resolve when available.
+///
+/// The database is built once per process and shared by every render.
 fn build_options() -> resvg::usvg::Options<'static> {
-    let mut opt = resvg::usvg::Options::default();
-    let db = opt.fontdb_mut();
-    db.load_system_fonts();
-    #[cfg(feature = "bundled-fonts")]
-    {
-        db.load_font_data(include_bytes!("../fonts/LiberationSans-Regular.ttf").to_vec());
-        db.load_font_data(include_bytes!("../fonts/LiberationSans-Bold.ttf").to_vec());
-        // Default sans-serif → the bundled face, so text rasterizes even with no
-        // system fonts. (Named families still resolve from system fonts above.)
-        db.set_sans_serif_family("Liberation Sans");
+    static FONTS: std::sync::OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    let fontdb = FONTS
+        .get_or_init(|| {
+            let mut db = resvg::usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            #[cfg(feature = "bundled-fonts")]
+            {
+                db.load_font_data(include_bytes!("../fonts/LiberationSans-Regular.ttf").to_vec());
+                db.load_font_data(include_bytes!("../fonts/LiberationSans-Bold.ttf").to_vec());
+                // Default sans-serif → the bundled face, so text rasterizes even with no
+                // system fonts. (Named families still resolve from system fonts above.)
+                db.set_sans_serif_family("Liberation Sans");
+            }
+            std::sync::Arc::new(db)
+        })
+        .clone();
+    resvg::usvg::Options {
+        fontdb,
+        ..Default::default()
     }
-    opt
 }
 
 #[cfg(test)]
