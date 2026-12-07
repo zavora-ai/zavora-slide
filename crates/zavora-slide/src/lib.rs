@@ -37,6 +37,7 @@ pub use qa::{design_lint, design_lint_with_config};
 mod from_dom;
 
 pub use zavora_slide_layout::{Color, Item, Scene, TextLine};
+pub use zavora_slide_opc::{OpcError, PackageLimits};
 pub use zavora_slide_oxml::Align;
 pub use zavora_slide_oxml::RunFormat;
 pub use zavora_slide_oxml::{AutoFit, BulletKind, SpacingValue};
