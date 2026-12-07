@@ -70,6 +70,9 @@ impl SlideSize {
 pub struct Presentation {
     pub root_attrs: Vec<(String, String)>,
     pub master_ids: Vec<SlideIdEntry>,
+    /// Relationship ids of `<p:notesMasterIdLst>` entries: a deck whose slides have speaker
+    /// notes names its notes master here.
+    pub notes_master_r_ids: Vec<String>,
     pub slide_ids: Vec<SlideIdEntry>,
     pub slide_size: SlideSize,
     /// `<p:notesSz>` — required by the schema; default 7.5"×10" portrait.
@@ -84,6 +87,7 @@ impl Presentation {
         Self {
             root_attrs: default_root_attrs(),
             master_ids: Vec::new(),
+            notes_master_r_ids: Vec::new(),
             slide_ids: Vec::new(),
             slide_size: SlideSize::widescreen(),
             notes_size: SlideSize::notes_default(),
@@ -99,6 +103,7 @@ impl Presentation {
         let mut pres = Presentation {
             root_attrs: Vec::new(),
             master_ids: Vec::new(),
+            notes_master_r_ids: Vec::new(),
             slide_ids: Vec::new(),
             slide_size: SlideSize {
                 cx: 0,
@@ -119,12 +124,18 @@ impl Presentation {
                         pres.master_ids = parse_id_list(&mut reader, b"sldMasterId")?
                     }
                     b"sldIdLst" => pres.slide_ids = parse_id_list(&mut reader, b"sldId")?,
+                    b"notesMasterIdLst" => {
+                        pres.notes_master_r_ids = parse_id_list(&mut reader, b"notesMasterId")?
+                            .into_iter()
+                            .map(|entry| entry.r_id)
+                            .collect()
+                    }
                     _ => pres.extra_children.push(capture_subtree(&mut reader, &e)?),
                 },
                 Event::Empty(e) => match local(e.name().as_ref()) {
                     b"sldSz" => pres.slide_size = parse_sld_sz(&e)?,
                     b"notesSz" => pres.notes_size = parse_sld_sz(&e)?,
-                    b"sldMasterIdLst" | b"sldIdLst" => {}
+                    b"sldMasterIdLst" | b"sldIdLst" | b"notesMasterIdLst" => {}
                     _ => {
                         let mut w = Writer::new(Vec::new());
                         w.write_event(Event::Empty(e.borrow()))?;
@@ -163,6 +174,16 @@ impl Presentation {
             "p:sldMasterId",
             &self.master_ids,
         )?;
+        // CT_Presentation: sldMasterIdLst, notesMasterIdLst, handoutMasterIdLst, sldIdLst.
+        if !self.notes_master_r_ids.is_empty() {
+            w.write_event(Event::Start(BytesStart::new("p:notesMasterIdLst")))?;
+            for r_id in &self.notes_master_r_ids {
+                let mut el = BytesStart::new("p:notesMasterId");
+                el.push_attribute(("r:id", r_id.as_str()));
+                w.write_event(Event::Empty(el))?;
+            }
+            w.write_event(Event::End(BytesEnd::new("p:notesMasterIdLst")))?;
+        }
         write_id_list(&mut w, "p:sldIdLst", "p:sldId", &self.slide_ids)?;
 
         let mut sz = BytesStart::new("p:sldSz");

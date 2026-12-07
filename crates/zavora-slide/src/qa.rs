@@ -35,6 +35,10 @@ pub struct ElementInfo {
     pub bbox_fraction: (f64, f64, f64, f64),
     /// Z-order (0 = bottom-most).
     pub z_order: usize,
+    /// The shape index (`shape_idx`) of the slide shape this element was drawn from, when the
+    /// scene records it. One shape can be drawn as several elements: a table as its cells, a
+    /// chart as its bars and labels.
+    pub shape: Option<usize>,
 }
 
 /// Severity of a finding.
@@ -335,6 +339,7 @@ fn build_element_list(scene: &Scene) -> Vec<ElementInfo> {
                 Item::Shape { rect, .. } => (ElementKind::Shape, *rect),
                 Item::Image { rect, .. } => (ElementKind::Image, *rect),
                 Item::Rect { rect, .. } => (ElementKind::Shape, *rect),
+                Item::Path { .. } => (ElementKind::Shape, item.bounds()),
             };
 
             let bbox_fraction = if sw > 0.0 && sh > 0.0 {
@@ -354,6 +359,13 @@ fn build_element_list(scene: &Scene) -> Vec<ElementInfo> {
                 bbox_emu: rect,
                 bbox_fraction,
                 z_order: i,
+                shape: match scene.source_of(i) {
+                    Some(zavora_slide_layout::ItemSource::Shape(index))
+                    | Some(zavora_slide_layout::ItemSource::Image(index))
+                    | Some(zavora_slide_layout::ItemSource::Table(index))
+                    | Some(zavora_slide_layout::ItemSource::Chart(index)) => Some(index),
+                    Some(zavora_slide_layout::ItemSource::Background) | None => None,
+                },
             }
         })
         .collect()

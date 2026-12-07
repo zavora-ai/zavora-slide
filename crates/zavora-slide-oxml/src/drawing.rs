@@ -35,7 +35,8 @@ pub enum Align {
 }
 
 impl Align {
-    fn attr(self) -> &'static str {
+    /// The `a:pPr@algn` value for this alignment.
+    pub fn attr(self) -> &'static str {
         match self {
             Align::Left => "l",
             Align::Center => "ctr",
@@ -471,8 +472,15 @@ impl Shape {
             }
             None => "<p:spPr/>".to_string(),
         };
+        // An autoshape takes the style PowerPoint gives a new shape, so it is visible without a
+        // fill of its own; a text box and a placeholder take none.
+        let style = if self.text_box || self.placeholder.is_some() {
+            ""
+        } else {
+            crate::slide_dom::SHAPE_STYLE
+        };
         format!(
-            "<p:sp><p:nvSpPr><p:cNvPr id=\"{}\" name=\"{}\"/>{cnv_sp}{nv_pr}</p:nvSpPr>{sp_pr}{}</p:sp>",
+            "<p:sp><p:nvSpPr><p:cNvPr id=\"{}\" name=\"{}\"/>{cnv_sp}{nv_pr}</p:nvSpPr>{sp_pr}{style}{}</p:sp>",
             self.id,
             esc(&self.name),
             self.body.to_xml()

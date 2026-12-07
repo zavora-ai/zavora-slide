@@ -9,7 +9,7 @@
 mod test_util;
 
 use test_util::{assert_only_changed, package_entries, reopen};
-use zavora_slide::{CoreProperties, Layout, Presentation};
+use zavora_slide::{CoreProperties, Emu, Layout, Presentation};
 use zavora_slide_opc::OpcPackage;
 use zavora_slide_oxml::{ClickAction, SlideDom};
 
@@ -465,19 +465,56 @@ fn links_set_through_the_slide_api_resolve_in_the_saved_package() {
 }
 
 #[test]
-fn a_jump_needs_a_target_that_exists_in_a_file() {
+fn a_jump_needs_a_target_slide_that_exists() {
     let mut opened = Presentation::open(SAMPLE).unwrap();
     let past_the_end = opened.slide_count();
     assert!(matches!(
         opened.set_shape_jump(0, 0, past_the_end),
         Err(zavora_slide::SlideError::NotFound(_))
     ));
+}
 
+/// A new deck takes jumps as an opened one does, and a jump follows its target when slides
+/// move: the relationship is resolved to the target's part when the deck is saved.
+#[test]
+fn a_jump_on_a_new_deck_follows_its_target_slide() {
     let mut built = Presentation::new();
     built.add_slide(Layout::Blank);
     built.add_slide(Layout::Blank);
-    assert!(matches!(
-        built.set_shape_jump(0, 0, 1),
-        Err(zavora_slide::SlideError::Unsupported(_))
-    ));
+    built.add_slide(Layout::Blank);
+    let button = built
+        .slide_mut(0)
+        .unwrap()
+        .add_text_box(
+            "Go",
+            Emu::inches(1.0),
+            Emu::inches(1.0),
+            Emu::inches(2.0),
+            Emu::inches(1.0),
+        )
+        .index();
+    built.set_shape_jump(0, button, 1).unwrap();
+    // The target moves to the end: the jump still points at it.
+    built.move_slide(1, 2).unwrap();
+    let saved = built.save_to_buffer().unwrap();
+    let pkg = zavora_slide_opc::OpcPackage::from_reader(std::io::Cursor::new(saved)).unwrap();
+    let rels = pkg.get_part_rels("/ppt/slides/slide1.xml").unwrap();
+    let jump = rels
+        .items
+        .iter()
+        .find(|rel| rel.rel_type == zavora_slide_opc::rel_types::SLIDE)
+        .expect("a slide relationship for the jump");
+    assert_eq!(jump.target, "slide3.xml");
+    let xml = String::from_utf8_lossy(pkg.get_part("/ppt/slides/slide1.xml").unwrap()).into_owned();
+    assert!(xml.contains(&format!(
+        "r:id=\"{}\" action=\"ppaction://hlinksldjump\"",
+        jump.id
+    )));
+
+    // Deleting the target removes the jump rather than leaving a link to nothing.
+    built.delete_slide(2).unwrap();
+    let saved = built.save_to_buffer().unwrap();
+    let pkg = zavora_slide_opc::OpcPackage::from_reader(std::io::Cursor::new(saved)).unwrap();
+    let xml = String::from_utf8_lossy(pkg.get_part("/ppt/slides/slide1.xml").unwrap()).into_owned();
+    assert!(!xml.contains("hlinksldjump"), "{xml}");
 }

@@ -317,6 +317,39 @@ pub enum Item {
         /// Rotation in degrees.
         rotation_deg: f64,
     },
+    /// A polyline, or a polygon when `closed`, through points in EMU: a chart's line, area or
+    /// pie slice.
+    Path {
+        points: Vec<(i64, i64)>,
+        closed: bool,
+        fill: Option<Color>,
+        /// Stroke colour and width in points.
+        outline: Option<(Color, f64)>,
+    },
+}
+
+impl Item {
+    /// The rectangle the item occupies, in EMU.
+    pub fn bounds(&self) -> Rect {
+        match self {
+            Item::Rect { rect, .. }
+            | Item::Shape { rect, .. }
+            | Item::Text { rect, .. }
+            | Item::Image { rect, .. } => *rect,
+            Item::Path { points, .. } => {
+                let xs = points.iter().map(|p| p.0);
+                let ys = points.iter().map(|p| p.1);
+                let (x0, x1) = (xs.clone().min().unwrap_or(0), xs.max().unwrap_or(0));
+                let (y0, y1) = (ys.clone().min().unwrap_or(0), ys.max().unwrap_or(0));
+                Rect {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                }
+            }
+        }
+    }
 }
 
 /// What part of the slide an item was drawn from.
@@ -326,13 +359,14 @@ pub enum Item {
 /// anything a caller could edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemSource {
-    /// `shapes[index]` on the slide.
+    /// The shape at this shape index: its position among the slide's shapes, pictures,
+    /// frames, connectors and groups, in drawing order.
     Shape(usize),
-    /// `images[index]`.
+    /// The picture at this shape index.
     Image(usize),
-    /// `tables[index]`.
+    /// The table at this shape index.
     Table(usize),
-    /// `chart_frames[index]`.
+    /// The chart at this shape index.
     Chart(usize),
     /// The slide background, which belongs to no shape.
     Background,
