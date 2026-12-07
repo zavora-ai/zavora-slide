@@ -227,8 +227,16 @@ fn slide_has_graphic_frame_referencing_chart() {
         slide_xml.contains("uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\""),
         "graphicFrame should reference the chart URI"
     );
+    let chart_rel = pkg
+        .get_part_rels("/ppt/slides/slide1.xml")
+        .and_then(|rels| {
+            rels.get_by_type(
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart",
+            )
+        })
+        .expect("slide should have a chart relationship");
     assert!(
-        slide_xml.contains("r:id=\"rId20\""),
+        slide_xml.contains(&format!("r:id=\"{}\"", chart_rel.id)),
         "graphicFrame should reference the chart relationship"
     );
 }
@@ -242,8 +250,10 @@ fn slide_to_chart_relationship_exists() {
         .expect("slide should have relationships");
 
     let chart_rel = rels
-        .get_by_id("rId20")
-        .expect("should have rId20 for chart");
+        .get_by_type("http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart")
+        .expect("should have a chart relationship");
+    // Clear of the layout (rId1) and notes (rId2) relationships a new slide reserves.
+    assert!(!matches!(chart_rel.id.as_str(), "rId1" | "rId2"));
     assert_eq!(
         chart_rel.rel_type,
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart"

@@ -292,6 +292,20 @@ pub struct ShapeInfo {
     pub text: Option<String>,
 }
 
+/// The style PowerPoint gives a new autoshape: filled with accent 1, outlined in a darker
+/// shade of it, its text in the light theme colour. Without it a shape with no fill of its own
+/// draws as nothing.
+pub const SHAPE_STYLE: &str = "<p:style><a:lnRef idx=\"2\"><a:schemeClr val=\"accent1\">\
+<a:shade val=\"50000\"/></a:schemeClr></a:lnRef><a:fillRef idx=\"1\"><a:schemeClr val=\"accent1\"/>\
+</a:fillRef><a:effectRef idx=\"0\"><a:schemeClr val=\"accent1\"/></a:effectRef>\
+<a:fontRef idx=\"minor\"><a:schemeClr val=\"lt1\"/></a:fontRef></p:style>";
+
+/// The style PowerPoint gives a new connector: a line in accent 1.
+pub const CONNECTOR_STYLE: &str = "<p:style><a:lnRef idx=\"1\"><a:schemeClr val=\"accent1\"/>\
+</a:lnRef><a:fillRef idx=\"0\"><a:schemeClr val=\"accent1\"/></a:fillRef><a:effectRef idx=\"0\">\
+<a:schemeClr val=\"accent1\"/></a:effectRef><a:fontRef idx=\"minor\"><a:schemeClr val=\"tx1\"/>\
+</a:fontRef></p:style>";
+
 /// A slide part (`ppt/slides/slideN.xml`) as an editable DOM.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlideDom {
@@ -487,8 +501,9 @@ impl SlideDom {
              <p:cNvSpPr/><p:nvPr/></p:nvSpPr>\
              <p:spPr><a:xfrm><a:off x=\"{x}\" y=\"{y}\"/>\
              <a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
-             <a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom></p:spPr>\
-             <p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>"
+             <a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom></p:spPr>{SHAPE_STYLE}\
+             <p:txBody><a:bodyPr rtlCol=\"0\" anchor=\"ctr\"/><a:lstStyle/><a:p><a:pPr algn=\"ctr\"/></a:p></p:txBody></p:sp>",
+            prst = crate::xml::escape_public(prst)
         );
         let doc = Document::parse(sp_xml.as_bytes())?;
         let sp = doc
@@ -556,7 +571,7 @@ impl SlideDom {
              <p:spPr>\
              <a:xfrm><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
              <a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>\
-             </p:spPr>\
+             </p:spPr>{CONNECTOR_STYLE}\
              </p:cxnSp>"
         );
 
@@ -594,8 +609,8 @@ impl SlideDom {
              <p:cNvSpPr/><p:nvPr/></p:nvSpPr>\
              <p:spPr><a:xfrm><a:off x=\"{x}\" y=\"{y}\"/>\
              <a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>\
-             {cust_geom}</p:spPr>\
-             <p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>"
+             {cust_geom}</p:spPr>{SHAPE_STYLE}\
+             <p:txBody><a:bodyPr rtlCol=\"0\" anchor=\"ctr\"/><a:lstStyle/><a:p><a:pPr algn=\"ctr\"/></a:p></p:txBody></p:sp>"
         );
         let doc = Document::parse(sp_xml.as_bytes())?;
         let sp = doc
@@ -719,34 +734,62 @@ impl SlideDom {
 
     // ─── Paragraph-level editing (Req 1.1–1.4) ────────────────────────────
 
-    /// Return the text body (`<p:txBody>` or `<a:txBody>`) for the shape at the
-    /// given index in the shape tree. Returns a typed error if the shape doesn't
-    /// exist or has no text body.
+    /// Return the text body (`<p:txBody>`) of the shape at `shape_idx`.
+    ///
+    /// `shape_idx` counts every drawn element of the slide in z-order — the same index
+    /// [`SlideDom::all_shapes`], geometry, fill and table calls use — so one index names one
+    /// shape whichever call receives it. Only an autoshape or text box (`p:sp`) has a text
+    /// frame; a picture, table, chart, connector or group is refused by name.
     fn text_body_by_index(&self, shape_idx: usize) -> Result<&Element> {
         let sp = self
-            .shapes()
+            .all_shapes()
+            .into_iter()
             .nth(shape_idx)
-            .ok_or_else(|| OxmlError::Parse(format!("no shape at index {shape_idx}")))?;
+            .ok_or_else(|| {
+                OxmlError::Parse(format!(
+                    "no shape at index {shape_idx} (the slide has {} shapes)",
+                    self.all_shapes().len()
+                ))
+            })?;
+        if sp.local_name() != b"sp" {
+            return Err(not_a_text_frame(shape_idx, sp));
+        }
         sp.find_descendant(b"txBody")
             .ok_or_else(|| OxmlError::Parse(format!("shape at index {shape_idx} has no text body")))
     }
 
-    /// Mutable text body for the shape at `shape_idx`.
+    /// Mutable text body for the shape at `shape_idx` (see [`Self::text_body_by_index`]).
     fn text_body_by_index_mut(&mut self, shape_idx: usize) -> Result<&mut Element> {
-        let tree = self
-            .sp_tree_mut()
-            .ok_or_else(|| OxmlError::Parse("slide has no spTree".into()))?;
-        let sp = tree
-            .children
-            .iter_mut()
-            .filter_map(|n| match n {
-                Node::Element(e) if e.local_name() == b"sp" => Some(e),
-                _ => None,
-            })
-            .nth(shape_idx)
-            .ok_or_else(|| OxmlError::Parse(format!("no shape at index {shape_idx}")))?;
+        let count = self.all_shapes().len();
+        let sp = self.shape_element_mut(shape_idx).map_err(|_| {
+            OxmlError::Parse(format!(
+                "no shape at index {shape_idx} (the slide has {count} shapes)"
+            ))
+        })?;
+        if sp.local_name() != b"sp" {
+            return Err(not_a_text_frame(shape_idx, sp));
+        }
         find_descendant_mut(sp, b"txBody")
             .ok_or_else(|| OxmlError::Parse(format!("shape at index {shape_idx} has no text body")))
+    }
+
+    /// Give the autoshape at `shape_idx` an empty text body when it has none, so a paragraph can
+    /// be added to it. A shape that cannot hold text is refused.
+    fn ensure_text_body(&mut self, shape_idx: usize) -> Result<()> {
+        let sp = self.shape_element_mut(shape_idx)?;
+        if sp.local_name() != b"sp" {
+            return Err(not_a_text_frame(shape_idx, sp));
+        }
+        if find_descendant_mut(sp, b"txBody").is_none() {
+            // After `spPr` and any `p:style`, where CT_Shape puts the text body.
+            let at = sp
+                .children
+                .iter()
+                .position(|n| matches!(n, Node::Element(e) if e.local_name() == b"extLst"))
+                .unwrap_or(sp.children.len());
+            sp.insert_child_at(at, Node::Element(empty_text_body()));
+        }
+        Ok(())
     }
 
     /// Return the paragraphs (`<a:p>`) in the text body of the shape at
@@ -760,7 +803,26 @@ impl SlideDom {
     /// `shape_idx`. The paragraph contains a single run with the given text.
     /// Returns a typed error if the text body doesn't exist (Req 1.4).
     pub fn add_paragraph(&mut self, shape_idx: usize, text: &str) -> Result<()> {
+        self.ensure_text_body(shape_idx)?;
         let tx = self.text_body_by_index_mut(shape_idx)?;
+        // A frame whose only paragraph is empty (a new shape's) takes the text in that paragraph,
+        // keeping its formatting, rather than gaining a blank first line.
+        let paragraphs: Vec<usize> = tx
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| matches!(n, Node::Element(e) if e.local_name() == b"p"))
+            .map(|(i, _)| i)
+            .collect();
+        if let [only] = paragraphs[..]
+            && let Node::Element(para) = &mut tx.children[only]
+            && !para
+                .child_elements()
+                .any(|c| matches!(c.local_name(), b"r" | b"br" | b"fld"))
+        {
+            append_to_paragraph(para, Node::Element(make_run(text, None)));
+            return Ok(());
+        }
         let p = make_simple_paragraph(text);
         tx.children.push(Node::Element(p));
         Ok(())
@@ -776,6 +838,11 @@ impl SlideDom {
         text: &str,
     ) -> Result<()> {
         let tx = self.text_body_by_index_mut(shape_idx)?;
+        let count = tx.children_named(b"p").count();
+        if para_idx == count {
+            // Inserting at the end is appending.
+            return self.add_paragraph(shape_idx, text);
+        }
         // Find the position of the Nth <a:p> among all children (which may
         // include bodyPr, lstStyle, whitespace nodes, etc.).
         let insert_pos = nth_p_child_position(tx, para_idx)?;
@@ -858,8 +925,7 @@ impl SlideDom {
                 ));
             }
         };
-        let run = make_run(text, None);
-        para.children.push(Node::Element(run));
+        append_to_paragraph(para, Node::Element(make_run(text, None)));
         Ok(())
     }
 
@@ -975,7 +1041,7 @@ impl SlideDom {
         };
         let mut br = new_element(b"a:br");
         br.self_closing = true;
-        para.children.push(Node::Element(br));
+        append_to_paragraph(para, Node::Element(br));
         Ok(())
     }
 
@@ -1016,6 +1082,14 @@ impl SlideDom {
         para_idx: usize,
         algn: &str,
     ) -> Result<()> {
+        if !matches!(
+            algn,
+            "l" | "ctr" | "r" | "just" | "dist" | "justLow" | "thaiDist"
+        ) {
+            return Err(OxmlError::Parse(format!(
+                "unknown paragraph alignment '{algn}'; use l, ctr, r, just or dist"
+            )));
+        }
         let ppr = self.ensure_ppr(shape_idx, para_idx)?;
         ppr.set_attr(b"algn", algn.as_bytes());
         Ok(())
@@ -1094,13 +1168,13 @@ impl SlideDom {
             BulletKind::Char(ch) => {
                 let mut el = new_element(b"a:buChar");
                 el.self_closing = true;
-                el.set_attr(b"char", ch.as_bytes());
+                el.set_attr(b"char", escape_attr(ch).as_bytes());
                 el
             }
             BulletKind::AutoNum(typ) => {
                 let mut el = new_element(b"a:buAutoNum");
                 el.self_closing = true;
-                el.set_attr(b"type", typ.as_bytes());
+                el.set_attr(b"type", escape_attr(typ).as_bytes());
                 el
             }
         };
@@ -1227,18 +1301,44 @@ impl SlideDom {
     fn ensure_xfrm(&mut self, shape_idx: usize) -> Result<&mut Element> {
         let sp = self.shape_element_mut(shape_idx)?;
 
-        // Ensure spPr exists. Look for either `p:spPr` or `spPr` (local name).
+        // A graphic frame (table, chart) states its transform as its own `p:xfrm`; a
+        // `p:spPr` there is outside the schema.
+        if sp.local_name() == b"graphicFrame" {
+            if first_child_named_mut(sp, b"xfrm").is_none() {
+                let mut xfrm = new_element(b"p:xfrm");
+                xfrm.self_closing = true;
+                // After the non-visual properties, before `a:graphic`.
+                let at = sp
+                    .children
+                    .iter()
+                    .position(|n| matches!(n, Node::Element(e) if e.local_name() == b"graphic"))
+                    .unwrap_or(sp.children.len());
+                sp.children.insert(at, Node::Element(xfrm));
+            }
+            return first_child_named_mut(sp, b"xfrm")
+                .ok_or_else(|| OxmlError::Parse("graphic frame has no xfrm".into()));
+        }
+
+        // A group's transform lives in `p:grpSpPr`, everything else's in `p:spPr`.
+        let (props_local, props_name): (&[u8], &[u8]) = if sp.local_name() == b"grpSp" {
+            (b"grpSpPr", b"p:grpSpPr")
+        } else {
+            (b"spPr", b"p:spPr")
+        };
         let has_sppr = sp
             .children
             .iter()
-            .any(|n| matches!(n, Node::Element(e) if e.local_name() == b"spPr"));
+            .any(|n| matches!(n, Node::Element(e) if e.local_name() == props_local));
         if !has_sppr {
-            let mut sppr = new_element(b"p:spPr");
+            let mut sppr = new_element(props_name);
             sppr.self_closing = true;
-            // spPr typically comes after nvSpPr/nvPicPr/nvCxnSpPr and before txBody.
-            // Append it — the shape structure doesn't use insert_child_ordered at
-            // the shape level, but spPr is always present in well-formed shapes.
-            sp.children.push(Node::Element(sppr));
+            // After the non-visual properties (and a picture's blipFill), before any text body.
+            let at = sp
+                .children
+                .iter()
+                .position(|n| matches!(n, Node::Element(e) if matches!(e.local_name(), b"txBody" | b"style" | b"extLst")))
+                .unwrap_or(sp.children.len());
+            sp.children.insert(at, Node::Element(sppr));
         }
 
         // Get mutable reference to spPr.
@@ -1246,7 +1346,7 @@ impl SlideDom {
             .children
             .iter_mut()
             .find_map(|n| match n {
-                Node::Element(e) if e.local_name() == b"spPr" => Some(e),
+                Node::Element(e) if e.local_name() == props_local => Some(e),
                 _ => None,
             })
             .unwrap();
@@ -1331,6 +1431,7 @@ impl SlideDom {
     /// are preserved byte-for-byte (Req 7.4).
     pub fn set_shape_fill(&mut self, shape_idx: usize, fill: &FillSpec) -> Result<()> {
         let sp = self.shape_element_mut(shape_idx)?;
+        refuse_frame_styling(shape_idx, sp)?;
 
         // Ensure spPr exists.
         let has_sppr = sp
@@ -1376,6 +1477,7 @@ impl SlideDom {
     /// Sibling shapes are preserved byte-for-byte (Req 7.4).
     pub fn set_shape_line(&mut self, shape_idx: usize, line: &LineSpec) -> Result<()> {
         let sp = self.shape_element_mut(shape_idx)?;
+        refuse_frame_styling(shape_idx, sp)?;
 
         // Ensure spPr exists.
         let has_sppr = sp
@@ -1548,12 +1650,100 @@ impl SlideDom {
 
     /// Next free shape id = 1 + max existing `p:cNvPr@id` (ids must be unique
     /// within the slide; the group shape is id 1).
-    fn next_shape_id(&self) -> u32 {
+    pub fn next_shape_id(&self) -> u32 {
         let mut max = 1u32;
         if let Some(tree) = self.sp_tree() {
             collect_max_cnvpr_id(tree, &mut max);
         }
         max + 1
+    }
+
+    /// The slide part's root element (`p:sld`), for reading.
+    pub fn root(&self) -> Option<&Element> {
+        self.doc.root()
+    }
+
+    /// Append an authored shape (`p:sp`, `p:pic`, `p:graphicFrame`, `p:cxnSp` or `p:grpSp`)
+    /// to the top of the z-order and return its shape index.
+    ///
+    /// The fragment may use the `p:`, `a:` and `r:` prefixes the slide part declares.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OxmlError::Parse`] when the XML does not parse or the slide has no shape tree.
+    pub fn append_shape_xml(&mut self, xml: &str) -> Result<usize> {
+        let node = parse_authored(xml)?;
+        let tree = self
+            .sp_tree_mut()
+            .ok_or_else(|| OxmlError::Parse("slide has no spTree".into()))?;
+        // Before any extension list, which closes the shape tree.
+        let at = tree
+            .children
+            .iter()
+            .position(|n| matches!(n, Node::Element(e) if e.local_name() == b"extLst"))
+            .unwrap_or(tree.children.len());
+        tree.children.insert(at, node);
+        Ok(self.all_shapes().len() - 1)
+    }
+
+    /// Replace the slide's own background (`p:cSld/p:bg`) with `bg_xml`, or remove it with `None`
+    /// so the slide shows its layout's background.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OxmlError::Parse`] when the XML does not parse or the slide has no `p:cSld`.
+    pub fn set_background_xml(&mut self, bg_xml: Option<&str>) -> Result<()> {
+        let node = bg_xml.map(parse_authored).transpose()?;
+        let root = self
+            .doc
+            .root_mut()
+            .ok_or_else(|| OxmlError::Parse("slide has no root element".into()))?;
+        let c_sld = first_child_named_mut(root, b"cSld")
+            .ok_or_else(|| OxmlError::Parse("slide has no cSld".into()))?;
+        c_sld
+            .children
+            .retain(|n| !matches!(n, Node::Element(e) if e.local_name() == b"bg"));
+        if let Some(node) = node {
+            // `p:bg` is the first child of `p:cSld`.
+            c_sld.children.insert(0, node);
+        }
+        Ok(())
+    }
+
+    /// Apply character formatting to every run of the shape at `shape_idx` and to its
+    /// end-of-paragraph properties, so text typed later takes the same format. Returns the
+    /// number of runs formatted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OxmlError::Parse`] when there is no such shape or it has no text frame.
+    pub fn format_shape_runs(&mut self, shape_idx: usize, fmt: &RunFormat) -> Result<usize> {
+        let tx = self.text_body_by_index_mut(shape_idx)?;
+        let mut touched = 0;
+        for p in tx.children.iter_mut() {
+            if let Node::Element(para) = p
+                && para.local_name() == b"p"
+            {
+                for r in para.children.iter_mut() {
+                    if let Node::Element(run) = r
+                        && run.local_name() == b"r"
+                    {
+                        apply_run_format(run, fmt);
+                        touched += 1;
+                    }
+                }
+            }
+        }
+        Ok(touched)
+    }
+
+    /// Remove every click or hover link that points at relationship `r_id`. Returns how many
+    /// were removed; used when the slide a jump points at is deleted.
+    pub fn remove_links_to(&mut self, r_id: &str) -> usize {
+        match self.doc.root_mut() {
+            Some(root) => remove_links_to(root, r_id.as_bytes()),
+            None => 0,
+        }
     }
 
     /// Apply character formatting to every run of a placeholder (by type, e.g.
@@ -2598,7 +2788,7 @@ fn apply_run_format(run: &mut Element, fmt: &RunFormat) {
         }
         // underline_style takes precedence over the boolean underline field.
         if let Some(style) = &fmt.underline_style {
-            rpr.set_attr(b"u", style.as_bytes());
+            rpr.set_attr(b"u", escape_attr(style).as_bytes());
         } else if let Some(u) = fmt.underline {
             rpr.set_attr(b"u", if u { b"sng" } else { b"none" });
         }
@@ -2606,13 +2796,13 @@ fn apply_run_format(run: &mut Element, fmt: &RunFormat) {
             rpr.set_attr(b"sz", ((sz * 100.0) as i64).to_string().as_bytes());
         }
         if let Some(strike) = &fmt.strikethrough {
-            rpr.set_attr(b"strike", strike.as_bytes());
+            rpr.set_attr(b"strike", escape_attr(strike).as_bytes());
         }
         if let Some(bl) = fmt.baseline {
             rpr.set_attr(b"baseline", bl.to_string().as_bytes());
         }
         if let Some(lang) = &fmt.lang {
-            rpr.set_attr(b"lang", lang.as_bytes());
+            rpr.set_attr(b"lang", escape_attr(lang).as_bytes());
         }
         // Theme color takes precedence over RGB color (Req 2.4).
         if let Some(sc) = &fmt.theme_color {
@@ -2635,7 +2825,7 @@ fn apply_run_format(run: &mut Element, fmt: &RunFormat) {
 /// after a leading `<a:ln>` if present (schema fill order), replacing any
 /// existing fill element.
 fn set_rpr_color(rpr: &mut Element, hex: &str) {
-    let val = hex.trim_start_matches('#').to_uppercase();
+    let val = escape_attr(&hex.trim_start_matches('#').to_uppercase());
     let fill_xml = format!("<a:solidFill><a:srgbClr val=\"{val}\"/></a:solidFill>");
     let fill = parse_fragment(&fill_xml);
     // Remove any existing fill element (solidFill/noFill/gradFill/...).
@@ -2692,7 +2882,7 @@ fn is_fill(local: &[u8]) -> bool {
 fn build_color_element(color: &ColorSpec) -> Node {
     match color {
         ColorSpec::Rgb(hex) => {
-            let val = hex.trim_start_matches('#').to_uppercase();
+            let val = escape_attr(&hex.trim_start_matches('#').to_uppercase());
             parse_fragment(&format!("<a:srgbClr val=\"{val}\"/>"))
         }
         ColorSpec::Theme(sc) => parse_fragment(&format!("<a:schemeClr val=\"{}\"/>", sc.val())),
@@ -2740,7 +2930,7 @@ fn build_fill_element(fill: &FillSpec) -> Node {
         FillSpec::Pattern { preset, fg, bg } => {
             // <a:pattFill prst="..."><a:fgClr>...</a:fgClr><a:bgClr>...</a:bgClr></a:pattFill>
             let mut patt = new_element(b"a:pattFill");
-            patt.set_attr(b"prst", preset.as_bytes());
+            patt.set_attr(b"prst", escape_attr(preset).as_bytes());
 
             let mut fg_el = new_element(b"a:fgClr");
             fg_el.children.push(build_color_element(fg));
@@ -2792,7 +2982,7 @@ fn build_line_element(line: &LineSpec) -> Node {
             if let Some(dash_val) = dash {
                 let mut prst_dash = new_element(b"a:prstDash");
                 prst_dash.self_closing = true;
-                prst_dash.set_attr(b"val", dash_val.as_bytes());
+                prst_dash.set_attr(b"val", escape_attr(dash_val).as_bytes());
                 ln.children.push(Node::Element(prst_dash));
             }
 
@@ -2867,13 +3057,100 @@ fn set_shape_text(sp: &mut Element, text: &str) -> Result<()> {
 
     // Drop existing runs, keep paragraph properties (a:pPr) intact.
     first_p.children.retain(|n| match n {
-        Node::Element(e) => e.local_name() != b"r",
+        Node::Element(e) => !matches!(e.local_name(), b"r" | b"br" | b"fld"),
         Node::Raw(_) => true,
     });
-    first_p
-        .children
-        .push(Node::Element(make_run(text, preserved_rpr)));
+    append_to_paragraph(first_p, Node::Element(make_run(text, preserved_rpr)));
+    // The new text replaces the whole frame: a second line of the old text would otherwise stay.
+    let mut seen_first = false;
+    tx.children.retain(|n| match n {
+        Node::Element(e) if e.local_name() == b"p" => !std::mem::replace(&mut seen_first, true),
+        _ => true,
+    });
     Ok(())
+}
+
+/// A table or chart frame has no fill or outline of its own (its `p:spPr` would be outside the
+/// schema); the cells or the chart carry them.
+fn refuse_frame_styling(shape_idx: usize, shape: &Element) -> Result<()> {
+    if shape.local_name() == b"graphicFrame" {
+        return Err(OxmlError::Parse(format!(
+            "shape at index {shape_idx} is a table or chart frame, which has no fill or outline \
+             of its own; style table cells with the table tools"
+        )));
+    }
+    Ok(())
+}
+
+/// Add a run or break at the end of a paragraph's content: before its `a:endParaRPr`, which
+/// must stay last, and opening a self-closing `<a:p/>`, whose children would otherwise not be
+/// written.
+fn append_to_paragraph(para: &mut Element, node: Node) {
+    let at = para
+        .children
+        .iter()
+        .position(|n| matches!(n, Node::Element(e) if e.local_name() == b"endParaRPr"))
+        .unwrap_or(para.children.len());
+    para.insert_child_at(at, node);
+}
+
+/// The error for a text edit addressed to a shape that has no text frame.
+fn not_a_text_frame(shape_idx: usize, shape: &Element) -> OxmlError {
+    let what = match shape.local_name() {
+        b"pic" => "a picture",
+        b"graphicFrame" if shape.find_descendant(b"tbl").is_some() => {
+            "a table (edit its cells with the table tools)"
+        }
+        b"graphicFrame" if shape.find_descendant(b"chart").is_some() => {
+            "a chart (change its data with the chart tools)"
+        }
+        b"graphicFrame" => "a graphic frame",
+        b"cxnSp" => "a connector",
+        b"grpSp" => "a group",
+        _ => "not a text shape",
+    };
+    OxmlError::Parse(format!(
+        "shape at index {shape_idx} is {what} and has no text frame"
+    ))
+}
+
+/// `<p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody>`: a text frame with one empty paragraph.
+fn empty_text_body() -> Element {
+    let mut tx = new_element(b"p:txBody");
+    for name in [&b"a:bodyPr"[..], b"a:lstStyle", b"a:p"] {
+        let mut child = new_element(name);
+        child.self_closing = true;
+        tx.children.push(Node::Element(child));
+    }
+    tx
+}
+
+/// Parse one authored element (a shape, a background) from XML text.
+///
+/// Fragments name the `p:`, `a:` and `r:` prefixes the slide part already declares.
+fn parse_authored(xml: &str) -> Result<Node> {
+    Document::parse(xml.as_bytes())?
+        .nodes
+        .into_iter()
+        .find(|n| matches!(n, Node::Element(_)))
+        .ok_or_else(|| OxmlError::Parse("authored XML has no element".into()))
+}
+
+/// Remove every `a:hlinkClick` / `a:hlinkHover` under `el` whose `r:id` is `r_id`.
+fn remove_links_to(el: &mut Element, r_id: &[u8]) -> usize {
+    let before = el.children.len();
+    el.children.retain(|n| {
+        !matches!(n, Node::Element(e)
+            if matches!(e.local_name(), b"hlinkClick" | b"hlinkHover")
+                && e.attr(b"r:id") == Some(r_id))
+    });
+    let mut removed = before - el.children.len();
+    for child in el.children.iter_mut() {
+        if let Node::Element(e) = child {
+            removed += remove_links_to(e, r_id);
+        }
+    }
+    removed
 }
 
 /// Build an `<a:r>` element with optional preserved `<a:rPr>` and the given text.

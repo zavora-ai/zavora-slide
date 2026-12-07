@@ -333,6 +333,37 @@ pub fn scene_to_svg_with(scene: &Scene, target_px_w: u32, options: SvgOptions) -
                     ));
                 }
             }
+            Item::Path {
+                points,
+                closed,
+                fill,
+                outline,
+            } => {
+                if points.len() >= 2 {
+                    let mut d = String::new();
+                    for (i, (px, py)) in points.iter().enumerate() {
+                        let cmd = if i == 0 { 'M' } else { 'L' };
+                        d.push_str(&format!(
+                            "{cmd}{:.1},{:.1} ",
+                            *px as f64 * scale,
+                            *py as f64 * scale
+                        ));
+                    }
+                    if *closed {
+                        d.push('Z');
+                    }
+                    let fill_attr = fill.map(rgb).unwrap_or_else(|| "none".into());
+                    let (stroke, stroke_w) = match outline {
+                        Some((c, pt)) => (rgb(*c), (*pt * px_per_pt).max(0.5)),
+                        None => ("none".into(), 0.0),
+                    };
+                    s.push_str(&format!(
+                        "<path d=\"{}\" fill=\"{fill_attr}\" stroke=\"{stroke}\" \
+                         stroke-width=\"{stroke_w:.2}\" stroke-linejoin=\"round\"/>",
+                        d.trim_end()
+                    ));
+                }
+            }
         }
         if options.identify {
             s.push_str("</g>");

@@ -26,6 +26,9 @@ usable as an ordinary Rust library, CLI, or WebAssembly package.
   nine chart kinds, editable chart data, and embedded XLSX workbooks.
 - **Presentation features:** themes, palettes, font pairings, layout patterns,
   notes, footers, core properties, hyperlinks, and click actions.
+- **One slide model:** a new slide and an opened one are both held as the
+  slide's own XML, so every edit, `Slide::shapes`, the outline and the render
+  work the same on either, and one shape index names one shape for every call.
 - **Rendering and export:** SVG and PNG slide rendering, PDF export, Markdown
   extraction, and structured JSON outlines.
 - **Quality analysis:** contrast checks, design linting, geometry diagnostics,
@@ -51,6 +54,17 @@ std::fs::write("review.png", png)?;
 [dependencies]
 zavora-slide = "0.2"
 ```
+
+## What a render draws
+
+`render_slide`, `scene` and PDF export draw text (size, weight, colour,
+alignment, bullets, levels, line breaks, spacing), preset shapes, freeforms and
+connectors with solid and gradient fills, pictures with crop and rotation,
+backgrounds, tables, and bar, column, line, area, pie, doughnut and scatter
+charts from their cached values. They do not draw groups, SmartArt, embedded
+objects, linked pictures, effects, or radar and bubble charts (a labelled box);
+`Slide::not_drawn` names such shapes. A paragraph is drawn in its first run's
+formatting, theme fonts in a sans-serif face, and a PDF has no clickable links.
 
 ## Untrusted files
 

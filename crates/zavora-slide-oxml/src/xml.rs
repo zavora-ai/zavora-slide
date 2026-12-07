@@ -495,14 +495,55 @@ fn escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Reverse the predefined entities (sufficient for `<a:t>` text content).
+/// Reverse the predefined entities and numeric character references.
 fn unescape(b: &[u8]) -> String {
-    String::from_utf8_lossy(b)
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+    unescape_public(&String::from_utf8_lossy(b))
+}
+
+/// Decode XML text or an attribute value: the five predefined entities and numeric character
+/// references (`&#8217;`, `&#x2019;`). An unknown or malformed reference is kept as written.
+///
+/// ```
+/// use zavora_slide_oxml::xml::unescape_public;
+///
+/// assert_eq!(unescape_public("Q&amp;A &#8217;26 &#x2014; &lt;b&gt;"), "Q&A \u{2019}26 \u{2014} <b>");
+/// ```
+pub fn unescape_public(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let decoded = tail.find(';').filter(|end| *end <= 12).and_then(|end| {
+            let name = &tail[1..end];
+            let ch = match name {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => name
+                    .strip_prefix("#x")
+                    .or_else(|| name.strip_prefix("#X"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| name.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()))
+                    .and_then(char::from_u32),
+            }?;
+            Some((ch, end + 1))
+        });
+        match decoded {
+            Some((ch, used)) => {
+                out.push(ch);
+                rest = &tail[used..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
